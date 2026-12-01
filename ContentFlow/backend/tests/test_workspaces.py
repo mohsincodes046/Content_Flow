@@ -209,6 +209,7 @@ def test_every_private_route_requires_a_signed_in_user() -> None:
     """Route guard: a new endpoint cannot accidentally skip authentication."""
     public = {
         ("GET", "/api/health"), ("POST", "/api/auth/register"), ("POST", "/api/auth/login"),
+        ("POST", "/api/auth/forgot-password"), ("POST", "/api/auth/reset-password"),  # used signed out
         ("POST", "/api/auth/logout"), ("GET", "/api/social/oauth/{provider}/callback"),
         ("GET", "/api/social/webhook"), ("POST", "/api/social/webhook"), ("GET", "/api/invitations/{token}"),
         # Meta calls these directly; they are authenticated by Meta's signed_request instead.

@@ -1,15 +1,26 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import hashlib
+import hmac
+import os
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, HTTPException, Request, Response, status
 from sqlalchemy.exc import IntegrityError
 
-from app.config import SESSION_COOKIE, env_int
+from app import mailer
+from app.config import SESSION_COOKIE, env_int, public_frontend_url
 from app.database import Row, connect_database, utc_now
-from app.schemas import LoginCreate, PasswordChange, RegistrationCreate, SessionResponse
+from app.schemas import (
+    LoginCreate,
+    PasswordChange,
+    PasswordResetConfirm,
+    PasswordResetRequest,
+    RegistrationCreate,
+    SessionResponse,
+)
 from app.security import (
     DUMMY_PASSWORD_HASH,
     PASSWORD_HASHER,
@@ -166,4 +177,75 @@ def change_password(
             (user["id"], token_digest(session_token)),
         )
 
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Forgot password ------------------------------------------------------------------------------
+# A reset link carries a signed token instead of a stored row: user id, expiry and an HMAC
+# over both plus the user's current password hash. Changing the password changes the hash,
+# so a link works once, and every older link dies with it. The signing key is derived
+# from CONTENT_FLOW_TOKEN_ENCRYPTION_KEY, so no new secret is needed.
+RESET_LINK_MINUTES = 30
+_RESET_GENERIC = "If an account exists for that email, a password reset link is on its way. Check your inbox and spam folder."
+_RESET_INVALID = "This reset link is invalid or has expired. Request a new one."
+
+
+def _reset_signature(user_id: str, expires: int, password_hash: str) -> str:
+    key = os.environ.get("CONTENT_FLOW_TOKEN_ENCRYPTION_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Configure CONTENT_FLOW_TOKEN_ENCRYPTION_KEY on the backend.")
+    signing_key = hashlib.sha256(b"contentflow-password-reset:" + key.encode("utf-8")).digest()
+    message = f"{user_id}|{expires}|{password_hash}".encode("utf-8")
+    return hmac.new(signing_key, message, hashlib.sha256).hexdigest()
+
+
+def password_reset_token(user_id: str, password_hash: str, now: Optional[datetime] = None) -> str:
+    expires = int((now or datetime.now(timezone.utc)).timestamp()) + RESET_LINK_MINUTES * 60
+    return f"{user_id}.{expires}.{_reset_signature(user_id, expires, password_hash)}"
+
+
+@router.post("/api/auth/forgot-password", status_code=status.HTTP_202_ACCEPTED)
+def forgot_password(payload: PasswordResetRequest, request: Request, background: BackgroundTasks) -> dict[str, str]:
+    if not mailer.mail_is_configured():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Password reset email is not set up on this server yet. Contact your workspace administrator.")
+    email = str(payload.email).strip().lower()
+    too_many = "Too many reset requests. Please wait a while and try again."
+    check_rate_limit("reset_ip", client_ip(request), env_int("CONTENT_FLOW_RESET_PER_IP_LIMIT", 10),
+                     timedelta(hours=1), detail=too_many)
+    # Per address too, so nobody can flood someone's inbox. Same answer either way.
+    check_rate_limit("reset_email", email, env_int("CONTENT_FLOW_RESET_PER_EMAIL_LIMIT", 3),
+                     timedelta(hours=1), detail=too_many)
+    with connect_database() as connection:
+        user = connection.execute(
+            "SELECT id, full_name, password_hash FROM users WHERE email = ?", (email,),
+        ).fetchone()
+    if user is not None:
+        link = f"{public_frontend_url()}/reset-password?token={password_reset_token(user['id'], user['password_hash'])}"
+        # Sent after the response, so the reply time does not reveal whether the account exists.
+        background.add_task(mailer.send_password_reset, email, user["full_name"], link, RESET_LINK_MINUTES)
+    return {"detail": _RESET_GENERIC}
+
+
+@router.post("/api/auth/reset-password", status_code=status.HTTP_204_NO_CONTENT)
+def reset_password(payload: PasswordResetConfirm, request: Request) -> Response:
+    check_rate_limit("reset_confirm_ip", client_ip(request), env_int("CONTENT_FLOW_RESET_PER_IP_LIMIT", 10),
+                     timedelta(minutes=15), detail="Too many attempts. Please wait a few minutes and try again.")
+    try:
+        user_id, expires_raw, signature = payload.token.split(".")
+        expires = int(expires_raw)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESET_INVALID) from error
+    if expires < int(datetime.now(timezone.utc).timestamp()):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESET_INVALID)
+    with connect_database() as connection:
+        connection.lock_for_write()
+        user = connection.execute("SELECT id, password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
+        expected = _reset_signature(user_id, expires, user["password_hash"]) if user is not None else ""
+        if user is None or not hmac.compare_digest(expected, signature):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESET_INVALID)
+        connection.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                           (PASSWORD_HASHER.hash(payload.new_password), user_id))
+        # Whoever knew the old password is signed out everywhere.
+        connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
     return Response(status_code=status.HTTP_204_NO_CONTENT)

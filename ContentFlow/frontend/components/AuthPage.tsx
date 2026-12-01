@@ -46,7 +46,7 @@ export default function AuthPage({ mode }: Props) {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (isForgot || isReset) {
-      setNotice("Secure password recovery needs email delivery to be configured. Contact your workspace administrator for now.");
+      await handlePasswordRecovery(new FormData(event.currentTarget));
       return;
     }
     setIsSubmitting(true);
@@ -74,6 +74,42 @@ export default function AuthPage({ mode }: Props) {
       setNotice(error instanceof Error
         ? `${error.message}${error instanceof TypeError ? ` Check that the backend is running at ${apiUrl}.` : ""}`
         : "Unable to sign in right now. Please try again.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  async function handlePasswordRecovery(form: FormData) {
+    // The reset link carries its one-time token in ?token=.
+    const token = isReset ? new URLSearchParams(window.location.search).get("token") ?? "" : "";
+    if (isReset && !token) {
+      setNotice("This page needs the link from your reset email. Request a new link to continue.");
+      return;
+    }
+    setIsSubmitting(true);
+    setNotice("");
+    try {
+      const response = await fetch(`${apiUrl}/api/auth/${isForgot ? "forgot-password" : "reset-password"}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(isForgot
+          ? { email: String(form.get("email") ?? "").trim() }
+          : { token, new_password: String(form.get("password") ?? "") }),
+      });
+      if (!response.ok) throw new Error(await getErrorMessage(response));
+      if (isForgot) {
+        const body: unknown = await response.json().catch(() => null);
+        setNotice(typeof body === "object" && body !== null && "detail" in body && typeof body.detail === "string"
+          ? body.detail : "If an account exists for that email, a password reset link is on its way.");
+      } else {
+        setNotice("Your password has been changed. Taking you to sign in…");
+        window.setTimeout(() => router.replace("/login"), 1500);
+      }
+    } catch (error) {
+      setNotice(error instanceof Error
+        ? `${error.message}${error instanceof TypeError ? " Check your connection and try again." : ""}`
+        : "Something went wrong. Please try again.");
     } finally {
       setIsSubmitting(false);
     }
@@ -133,6 +169,7 @@ return (
               </label>
             </>
           )}
+          {!isReset && (
           <label>
             <span>EMAIL ADDRESS</span>
             <input
@@ -144,6 +181,7 @@ return (
               autoComplete="email"
             />
           </label>
+          )}
           {!isForgot && (
             <label>
               <span>PASSWORD</span>
@@ -151,7 +189,7 @@ return (
                 name="password"
                 required
                 type="password"
-                minLength={isSignUp ? 8 : 1}
+                minLength={isSignUp || isReset ? 8 : 1}
                 maxLength={128}
                 placeholder={
                   isReset
