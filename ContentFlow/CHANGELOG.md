@@ -4,6 +4,9 @@ All notable changes to Content Flow. Newest first. Commits are on the `Mohsin` b
 
 ## Unreleased
 
+### Forgot password
+- Sign-in page **Forgot password?** now emails a reset link (Brevo HTTP API; `BREVO_API_KEY`, `CONTENT_FLOW_MAIL_FROM`). The link is valid for 30 minutes, works once, and signs the user out everywhere after the reset. Same answer for registered and unknown emails; rate limited per IP and per email. No database change.
+
 ### AI studio: production fixes
 - AI answers in a slightly different shape (another list key, capitalised or descriptive platform names, `description` instead of `text`, hashtag strings, nulls) are normalised instead of failing with "invalid format" (seen live on the Ideas tool).
 - A Gemini 429 now tries the fallback model too, because free-tier quotas are per model.
