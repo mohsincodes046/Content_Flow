@@ -111,3 +111,22 @@ def test_brevo_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(mailer.httpx, "post", lambda *a, **k: httpx.Response(401, json={}))
     assert mailer.send_password_reset("a@b.com", "", "https://x", 30) is False
+
+
+def test_quoted_settings_and_provider_reason_are_handled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    monkeypatch.setenv("BREVO_API_KEY", ' "k-123" ')
+    monkeypatch.setenv("CONTENT_FLOW_MAIL_FROM", "'sender@example.com'")
+    seen: dict = {}
+
+    def rejected(url: str, headers: dict, json: dict, timeout: float) -> httpx.Response:
+        seen.update(key=headers["api-key"], sender=json["sender"]["email"])
+        return httpx.Response(401, json={"message": "Key not found", "code": "unauthorized"})
+
+    monkeypatch.setattr(mailer.httpx, "post", rejected)
+    logged: list[str] = []
+    monkeypatch.setattr(mailer.logger, "warning", lambda message, *args: logged.append(message % args))
+    assert mailer.send_email("a@b.com", "s", "t", "h") is False
+    assert seen == {"key": "k-123", "sender": "sender@example.com"}
+    assert logged == ["Email provider rejected the message: HTTP 401 Key not found"]

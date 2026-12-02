@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
@@ -36,6 +37,7 @@ from app.security import (
 from app.workspaces import accept_invitation, create_workspace
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 @router.post("/api/auth/register", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
@@ -224,6 +226,10 @@ def forgot_password(payload: PasswordResetRequest, request: Request, background:
         link = f"{public_frontend_url()}/reset-password?token={password_reset_token(user['id'], user['password_hash'])}"
         # Sent after the response, so the reply time does not reveal whether the account exists.
         background.add_task(mailer.send_password_reset, email, user["full_name"], link, RESET_LINK_MINUTES)
+        logger.info("Password reset requested for an existing account; sending the email.")
+    else:
+        # Server log only (never in the response): explains "no email arrived" to an admin.
+        logger.info("Password reset requested for an email with no account; nothing sent.")
     return {"detail": _RESET_GENERIC}
 
 
